@@ -124,7 +124,7 @@ public class SessionManager implements IActions.IStore, IActions.IGet {
         this.setActivationStrategy(ActivationStrategy.CLASS_INSTRUMENTATION, loadAgent);
      
         
-        this.grpcServer = grpcPort>0?new RemoteGrpcServer(this.serverName, this.grpcPort, this.user, this.passwd, true, List.of()):null;
+        this.grpcServer = grpcPort>0?new RemoteGrpcServer(this.serverName, this.grpcPort, this.user, this.passwd, true, List.of(),30000,true):null;
 //        try {
 //            TransparentDirtyDetectorAgent.initialize();
 //            TransparentDirtyDetectorAgent.get()
