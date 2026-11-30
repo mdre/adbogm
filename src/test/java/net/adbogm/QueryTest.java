@@ -146,21 +146,22 @@ public class QueryTest {
     }
     
     
-    @Test
-    public void testQueryUncommitted() throws Exception {
-        Foo foo = new Foo();
-        foo = sm.store(foo);
-        sm.commit();
-        String rid = sm.getRID(foo);
-        sm.getCurrentTransaction().clearCache();
-        
-        //tener en cuenta que un query tipado devuelve objetos que están en el 
-        //caché del ogm, por lo que lo siguiente se cumple:
-        foo.setText("modified");
-        List<Foo> res = sm.query(Foo.class, "where @rid = " + rid);
-        assertEquals("modified", res.iterator().next().getText());
-    }
-    
+//    @Test
+//    este test ya no tiene relevancia porque ADB no soporte datos intermedios
+//    public void testQueryUncommitted() throws Exception {
+//        Foo foo = new Foo();
+//        foo = sm.store(foo);
+//        sm.commit();
+//        String rid = sm.getRID(foo);
+//        sm.getCurrentTransaction().clearCache();
+//        
+//        //tener en cuenta que un query tipado devuelve objetos que están en el 
+//        //caché del ogm, por lo que lo siguiente se cumple:
+//        foo.setText("modified");
+//        List<Foo> res = sm.query(Foo.class, "where @rid = " + rid);
+//        assertEquals("modified", res.iterator().next().getText());
+//    }
+//    
     
     /*
      * Testea la consulta de nodos con clase distinta a la clase Java.
