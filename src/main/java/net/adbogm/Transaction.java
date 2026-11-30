@@ -6,7 +6,6 @@ import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
@@ -23,7 +22,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
 import net.adbogm.annotations.Audit;
 import net.adbogm.annotations.CascadeDelete;
 import net.adbogm.annotations.RemoveOrphan;
@@ -1263,20 +1261,20 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
     /**
      * Transfiere todos los cambios de los objetos a las estructuras subyacentes.
      */
-    public synchronized void flush() {
-        //initInternalTx();
-        
-        for (Map.Entry<String, Object> e : dirty.entrySet()) {
-            String rid = e.getKey();
-            IObjectProxy o = (IObjectProxy) e.getValue();
-
-            // actualizar todos los objetos a nivel de cache de la base sin proceder a 
-            // bajarlos efectívamente.
-            o.___commit();
-        }
-        
-        //closeInternalTx();
-    }
+//    public synchronized void flush() {
+//        //initInternalTx();
+//        
+//        for (Map.Entry<String, Object> e : dirty.entrySet()) {
+//            String rid = e.getKey();
+//            IObjectProxy o = (IObjectProxy) e.getValue();
+//
+//            // actualizar todos los objetos a nivel de cache de la base sin proceder a 
+//            // bajarlos efectívamente.
+//            o.___commit();
+//        }
+//        
+//        //closeInternalTx();
+//    }
 
     /**
      * retorna el SessionManager asociado a la transacción
@@ -1641,7 +1639,7 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
     @Override
     public long query(String sql, String retVal) {
         //initInternalTx();
-        this.flush();
+//        this.flush();
         
         //OCommandSQL osql = new OCommandSQL(sql);
         ResultSet ors = this.arcadedbTransact.query("SQL",sql);
@@ -1666,7 +1664,7 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
     @Override
     public <T> List<T> query(Class<T> clazz) {
         //initInternalTx();
-        this.flush();
+//        this.flush();
 
         long init = System.currentTimeMillis();
 
@@ -1694,7 +1692,7 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
     @Override
     public <T> List<T> query(Class<T> clase, String body) {
         //initInternalTx();
-        this.flush();
+//        this.flush();
 
         ArrayList<T> ret = new ArrayList<>();
 

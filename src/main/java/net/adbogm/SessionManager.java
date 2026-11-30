@@ -291,10 +291,10 @@ public class SessionManager implements IActions.IStore, IActions.IGet {
     /**
      * Transfiere todos los cambios de los objetos a las estructuras subyacentes.
      */
-    public synchronized void flush() {
-        
-        this.publicTransaction.flush();
-    }
+//    public synchronized void flush() {
+//        
+//        this.publicTransaction.flush();
+//    }
 
     /**
      * Vuelve a cargar todos los objetos que han sido marcados como modificados con los datos desde las base.
