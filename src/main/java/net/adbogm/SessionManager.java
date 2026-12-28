@@ -39,7 +39,7 @@ import org.apache.logging.log4j.core.config.Configurator;
  *
  * @author Marcelo D. Ré {@literal <marcelo.re@gmail.com>}
  */
-public class SessionManager implements IActions.IStore, IActions.IGet {
+public class SessionManager implements IActions.IStore, IActions.IGet, IActions.ITransactionHook {
 
     private final static Logger LOGGER = LogManager.getLogger(SessionManager.class.getName());
 
@@ -286,6 +286,26 @@ public class SessionManager implements IActions.IStore, IActions.IGet {
      */
     public synchronized void commit() throws ConcurrentModification, OGMException {
         this.publicTransaction.commit();
+    }
+
+    @Override
+    public synchronized void AddAfterBegin(QueryLanguage language, String query) {
+        this.publicTransaction.AddAfterBegin(language, query);
+    }
+
+    @Override
+    public synchronized void AddAfterBegin(QueryLanguage language, String query, Map<String, Object> params) {
+        this.publicTransaction.AddAfterBegin(language, query, params);
+    }
+
+    @Override
+    public synchronized void AddBeforeCommit(QueryLanguage language, String query) {
+        this.publicTransaction.AddBeforeCommit(language, query);
+    }
+
+    @Override
+    public synchronized void AddBeforeCommit(QueryLanguage language, String query, Map<String, Object> params) {
+        this.publicTransaction.AddBeforeCommit(language, query, params);
     }
 
     /**

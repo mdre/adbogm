@@ -21,7 +21,7 @@ plugins {
 // ============================================================
 // Versión de ArcadeDB
 // ============================================================
-ext.arcadeDbVersion = '26.11.1'
+ext.arcadeDbVersion = '26.12.1'
 //ext.arcadeDbVersion = '26.8.1-SNAPSHOT'
 
 

@@ -146,4 +146,42 @@ public interface IActions {
         public <T> List<T> query(Class<T> clase, QueryLanguage language, String query, Map params);
     }
 
+    public interface ITransactionHook {
+        /**
+         * permite ejecutar acciones inmediatamente después de comenzar el begin
+         * de la transacacción y previo a procesar los nodos dirty
+         * @param language
+         * @param query 
+         */
+        public void AddAfterBegin(QueryLanguage language, String query);
+
+        /**
+         * permite ejecutar acciones con parámetros nombrados inmediatamente
+         * después de comenzar el begin de la transacción y previo a procesar
+         * los nodos dirty.
+         * @param language lenguaje de consulta soportado por ArcadeDB
+         * @param query comando a ejecutar
+         * @param params parámetros nombrados del comando
+         */
+        public void AddAfterBegin(QueryLanguage language, String query, Map<String, Object> params);
+        
+        /**
+         * permite ejecutar acciones inmediatamente antes de ejecutar el commit 
+         * de la base, luego de haber procesado todos los nodos.
+         * @param language
+         * @param query 
+         */
+        public void AddBeforeCommit(QueryLanguage language, String query);
+
+        /**
+         * permite ejecutar acciones con parámetros nombrados inmediatamente
+         * antes de ejecutar el commit de la base, luego de haber procesado
+         * todos los nodos. Los RIDs temporales (#-1:x) en la consulta y en los
+         * valores de parámetros se resuelven a los RIDs reales asignados.
+         * @param language lenguaje de consulta soportado por ArcadeDB
+         * @param query comando a ejecutar
+         * @param params parámetros nombrados del comando
+         */
+        public void AddBeforeCommit(QueryLanguage language, String query, Map<String, Object> params);
+    }
 }

@@ -17,11 +17,15 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import net.adbogm.annotations.Audit;
 import net.adbogm.annotations.CascadeDelete;
 import net.adbogm.annotations.RemoveOrphan;
@@ -56,7 +60,7 @@ import org.apache.logging.log4j.Logger;
  *
  * @author Marcelo D. Ré {@literal <marcelo.re@gmail.com>}
  */
-public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQuery {
+public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQuery, IActions.ITransactionHook {
 
     private final static Logger LOGGER = LogManager.getLogger(Transaction.class.getName());
 
@@ -91,6 +95,15 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
     
     // Generador de RIDs temporales en memoria (#-1:x)
     private final AtomicLong tempRidSequence = new AtomicLong(0);
+
+    private static final Pattern TEMP_RID_PATTERN = Pattern.compile("#-1:\\d+");
+
+    private record TransactionHookCommand(QueryLanguage language, String query, Map<String, Object> params) {}
+    private record PromotedVertex(String tempRid, String realRid, IObjectProxy proxy) {}
+
+    private final List<TransactionHookCommand> afterBeginHooks = new ArrayList<>();
+    private final List<TransactionHookCommand> beforeCommitHooks = new ArrayList<>();
+    private final Map<String, IObjectProxy> tempRidProxies = new ConcurrentHashMap<>();
     
     // objects that must be updated after database commit before ending transaction's commit
     private final Set<IObjectProxy> afterCommit = ConcurrentHashMap.newKeySet();
@@ -330,95 +343,123 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
             LOGGER.log(Level.DEBUG, "Objetos marcados como Dirty: {}", dirty.size());
             LOGGER.log(Level.DEBUG, "Objetos marcados como DirtyDeleted: {}", dirtyDeleted.size());
             
-            // FASE 2: Persistir vértices nuevos en la transacción activa para obtener RIDs reales
-            for (Map.Entry<String, Object> e : new ArrayList<>(dirty.entrySet())) {
-                String rid = e.getKey();
-                IObjectProxy o = (IObjectProxy) e.getValue();
-                if (!o.___isDeleted() && o.___isValid() && o.___isNew()) {
-                    if (rid.startsWith("#-1:")) {
-                        MutableVertex mv = o.___getVertex().modify();
-                        mv.setIdentity(null);
-                        mv.save();
-                        String realRid = mv.getIdentity().toString();
-                        LOGGER.log(Level.DEBUG, "RID temporal {} asignado a real: {}", rid, realRid);
-                        
-                        dirty.remove(rid);
-                        dirty.put(realRid, o);
-                        
-                        removeFromCache(rid);
-                        addToCache(realRid, o);
-                        
-                        o.___injectRid();
-                    }
-                }
-            }
-            
-            // FASE 3: process all the dirty objects (edges & updates):
-            Set<String> processedDirty = new HashSet<>();
-            while (!processedDirty.containsAll(dirty.keySet())) {
-                for (Map.Entry<String, Object> e : new ArrayList<>(dirty.entrySet())) {
-                    String rid = e.getKey();
-                    if (!processedDirty.contains(rid)) {
-                        IObjectProxy o = (IObjectProxy) e.getValue();
-                        if (!o.___isDeleted() && o.___isValid()) {
-                            LOGGER.log(Level.DEBUG, "Commiting: {} class: {} isValid: {}", new Object[]{rid, o.___getBaseClass(), o.___isValid()});
-                            // actualizar todos los objetos antes de bajarlos.
-                            
-                            //@TODO: CHEQUEAR VERSIÓN YA ACÁ
-                            o.___commit();
-                        }
-                        processedDirty.add(rid);
-                    }
-                }
-            }
-            
-            // process all objects to be deleted:
-            for (Map.Entry<String, Object> e : dirtyDeleted.entrySet()) {
-                String rid = e.getKey();
-                IObjectProxy o = (IObjectProxy) e.getValue();
-                if (o.___isDeleted() && o.___isValid()) {
-                    LOGGER.log(Level.DEBUG, "Commiting delete: {}", rid);
-                    this.internalDelete(e.getValue());
-                }
-            }
-            
-            // fill the sequence fields for the newly created objects:
-            // FIXME: anulo el rellenado de secuencias hasta que se implemente
-//            newrids.forEach(s -> {
-//                Object o = getFromCache(s);
-//                if (o != null) {
-//                    IObjectProxy p = (IObjectProxy)o;
-//                    if (!p.___isDeleted() && p.___isValid()) {
-//                        this.objectMapper.fillSequenceFields(o, this, p.___getVertex());
-//                    }
-//                }
-//            });
-            
-            LOGGER.log(Level.DEBUG, "\n\n\nFin persistencia pre-base. <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n\n\n");
-            // comitear los vértices
-            LOGGER.log(Level.DEBUG, "llamando al commit de la base"); //---------------------------------------
+            List<PromotedVertex> promotedInThisAttempt = new ArrayList<>();
             try {
-                LOGGER.log(Level.TRACE, "Transaction- Name: {} - nested: {} - ative: {} - IsolationLevel: {} - Stats: {}",
-                                        this.arcadedbTransact.getName(),
-                                        this.arcadedbTransact.getNestedTransactions(),
-                                        this.arcadedbTransact.isTransactionActive(),
-                                        this.arcadedbTransact.getTransactionIsolationLevel().name(),
-                                        this.arcadedbTransact.getStats()
-                                        );
-                this.arcadedbTransact.commit();
-                LOGGER.log(Level.DEBUG, "post database commit: Ok > Eliminar diryMarks");
-                // quitar la marca de nuevo a los objetos creados y comiteados.
-                 for (Map.Entry<String, Object> e : dirty.entrySet()) {
+                // FASE 1.5: Ejecutar hooks registrados para después del begin
+                executeHookCommands(this.afterBeginHooks, false);
+
+                // FASE 2: Persistir vértices nuevos en la transacción activa para obtener RIDs reales
+                for (Map.Entry<String, Object> e : new ArrayList<>(dirty.entrySet())) {
                     String rid = e.getKey();
                     IObjectProxy o = (IObjectProxy) e.getValue();
                     if (!o.___isDeleted() && o.___isValid() && o.___isNew()) {
-                        o.___setAsNew(false);
+                        if (rid.startsWith("#-1:")) {
+                            ObjectStruct oStruct = this.objectMapper.objectStruct(o.___getProxiedObject());
+                            MutableVertex mv = o.___getVertex().modify();
+                            VertexUtils.fillElement(mv, oStruct.fields);
+                            oStruct.removedProperties.forEach(mv::remove);
+                            try {
+                                mv.setIdentity(null);
+                                mv.save();
+                            } catch (RuntimeException saveEx) {
+                                mv.setIdentity(new RID(rid));
+                                throw saveEx;
+                            }
+                            String realRid = mv.getIdentity().toString();
+                            promotedInThisAttempt.add(new PromotedVertex(rid, realRid, o));
+                            LOGGER.log(Level.DEBUG, "RID temporal {} asignado a real: {}", rid, realRid);
+
+                            dirty.remove(rid);
+                            dirty.put(realRid, o);
+
+                            removeFromCache(rid);
+                            addToCache(realRid, o);
+
+                            o.___injectRid();
+                        }
                     }
                 }
-            } catch (ConcurrentModificationException ex) {
-                //closeInternalTx();
-                LOGGER.log(Level.TRACE, "COMMIT Exception: {}",ex.getMessage());
-                throw new ConcurrentModification(ex, this);
+
+                // FASE 3: process all the dirty objects (edges & updates):
+                Set<String> processedDirty = new HashSet<>();
+                while (!processedDirty.containsAll(dirty.keySet())) {
+                    for (Map.Entry<String, Object> e : new ArrayList<>(dirty.entrySet())) {
+                        String rid = e.getKey();
+                        if (!processedDirty.contains(rid)) {
+                            IObjectProxy o = (IObjectProxy) e.getValue();
+                            if (!o.___isDeleted() && o.___isValid()) {
+                                LOGGER.log(Level.DEBUG, "Commiting: {} class: {} isValid: {}", new Object[]{rid, o.___getBaseClass(), o.___isValid()});
+                                // actualizar todos los objetos antes de bajarlos.
+
+                                //@TODO: CHEQUEAR VERSIÓN YA ACÁ
+                                o.___commit();
+                            }
+                            processedDirty.add(rid);
+                        }
+                    }
+                }
+
+                // process all objects to be deleted:
+                for (Map.Entry<String, Object> e : dirtyDeleted.entrySet()) {
+                    String rid = e.getKey();
+                    IObjectProxy o = (IObjectProxy) e.getValue();
+                    if (o.___isDeleted() && o.___isValid()) {
+                        LOGGER.log(Level.DEBUG, "Commiting delete: {}", rid);
+                        this.internalDelete(e.getValue());
+                    }
+                }
+
+                // FASE 3.5: Ejecutar hooks registrados para antes del commit de la BD
+                executeHookCommands(this.beforeCommitHooks, true);
+
+                // fill the sequence fields for the newly created objects:
+                // FIXME: anulo el rellenado de secuencias hasta que se implemente
+//                newrids.forEach(s -> {
+//                    Object o = getFromCache(s);
+//                    if (o != null) {
+//                        IObjectProxy p = (IObjectProxy)o;
+//                        if (!p.___isDeleted() && p.___isValid()) {
+//                            this.objectMapper.fillSequenceFields(o, this, p.___getVertex());
+//                        }
+//                    }
+//                });
+
+                LOGGER.log(Level.DEBUG, "\n\n\nFin persistencia pre-base. <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n\n\n");
+                // comitear los vértices
+                LOGGER.log(Level.DEBUG, "llamando al commit de la base"); //---------------------------------------
+                try {
+                    LOGGER.log(Level.TRACE, "Transaction- Name: {} - nested: {} - ative: {} - IsolationLevel: {} - Stats: {}",
+                                            this.arcadedbTransact.getName(),
+                                            this.arcadedbTransact.getNestedTransactions(),
+                                            this.arcadedbTransact.isTransactionActive(),
+                                            this.arcadedbTransact.getTransactionIsolationLevel().name(),
+                                            this.arcadedbTransact.getStats()
+                                            );
+                    this.arcadedbTransact.commit();
+                    LOGGER.log(Level.DEBUG, "post database commit: Ok > Eliminar diryMarks");
+                    // quitar la marca de nuevo a los objetos creados y comiteados.
+                     for (Map.Entry<String, Object> e : dirty.entrySet()) {
+                        String rid = e.getKey();
+                        IObjectProxy o = (IObjectProxy) e.getValue();
+                        if (!o.___isDeleted() && o.___isValid() && o.___isNew()) {
+                            o.___setAsNew(false);
+                        }
+                    }
+                } catch (ConcurrentModificationException ex) {
+                    //closeInternalTx();
+                    LOGGER.log(Level.TRACE, "COMMIT Exception: {}",ex.getMessage());
+                    throw new ConcurrentModification(ex, this);
+                }
+            } catch (RuntimeException ex) {
+                if (this.arcadedbTransact.isTransactionActive()) {
+                    try {
+                        this.arcadedbTransact.rollback();
+                    } catch (RuntimeException rbEx) {
+                        ex.addSuppressed(rbEx);
+                    }
+                }
+                revertPromotedVertices(promotedInThisAttempt);
+                throw ex;
             }
             LOGGER.log(Level.DEBUG, "\n\n\ncommit base finalizado."); //-------------------------------------------------........
 
@@ -475,6 +516,9 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
             this.dirtyDeleted.clear();
             this.dirty.clear();
             this.storedObjects.clear();
+            this.afterBeginHooks.clear();
+            this.beforeCommitHooks.clear();
+            this.tempRidProxies.clear();
             
         } else {
             LOGGER.log(Level.DEBUG, "TransactionLevel: {}", this.nestedTransactionLevel);
@@ -484,6 +528,167 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
         //closeInternalTx();
     }
 
+    @Override
+    public synchronized void AddAfterBegin(QueryLanguage language, String query) {
+        AddAfterBegin(language, query, null);
+    }
+
+    @Override
+    public synchronized void AddAfterBegin(QueryLanguage language, String query, Map<String, Object> params) {
+        validateHookCommand(language, query);
+        Map<String, Object> paramsCopy = params != null ? new HashMap<>(params) : null;
+        this.afterBeginHooks.add(new TransactionHookCommand(language, query, paramsCopy));
+    }
+
+    @Override
+    public synchronized void AddBeforeCommit(QueryLanguage language, String query) {
+        AddBeforeCommit(language, query, null);
+    }
+
+    @Override
+    public synchronized void AddBeforeCommit(QueryLanguage language, String query, Map<String, Object> params) {
+        validateHookCommand(language, query);
+        Map<String, Object> paramsCopy = params != null ? new HashMap<>(params) : null;
+        this.beforeCommitHooks.add(new TransactionHookCommand(language, query, paramsCopy));
+    }
+
+    private void validateHookCommand(QueryLanguage language, String query) {
+        if (language == null) {
+            throw new IllegalArgumentException("El lenguaje de la consulta del hook no puede ser null.");
+        }
+        if (query == null || query.isBlank()) {
+            throw new IllegalArgumentException("La consulta del hook no puede ser null ni estar vacía.");
+        }
+    }
+
+    private void executeHookCommands(List<TransactionHookCommand> hooks, boolean resolveTempRids) {
+        for (TransactionHookCommand hook : hooks) {
+            String queryToExecute = hook.query();
+            Map<String, Object> paramsToExecute = hook.params();
+            if (resolveTempRids) {
+                queryToExecute = resolveTempRids(queryToExecute);
+                paramsToExecute = resolveParams(paramsToExecute);
+            } else if (TEMP_RID_PATTERN.matcher(queryToExecute).find()) {
+                LOGGER.log(Level.WARN, "Hook afterBegin contiene un RID temporal aún no persistido: {}", queryToExecute);
+            }
+
+            LOGGER.log(Level.DEBUG, "Ejecutando hook ({}): {}", hook.language(), queryToExecute);
+            if (paramsToExecute == null || paramsToExecute.isEmpty()) {
+                try (ResultSet rs = this.arcadedbTransact.command(hook.language().toString(), queryToExecute)) {
+                    // ResultSet cerrado automáticamente al salir del bloque try-with-resources
+                }
+            } else {
+                try (ResultSet rs = this.arcadedbTransact.command(hook.language().toString(), queryToExecute, paramsToExecute)) {
+                    // ResultSet cerrado automáticamente al salir del bloque try-with-resources
+                }
+            }
+        }
+    }
+
+    private String resolveTempRids(String input) {
+        Matcher matcher = TEMP_RID_PATTERN.matcher(input);
+        StringBuilder sb = new StringBuilder();
+        while (matcher.find()) {
+            String tempRid = matcher.group();
+            String realRid = resolveTempRidToken(tempRid);
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(realRid));
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
+    }
+
+    private String resolveTempRidToken(String tempRid) {
+        IObjectProxy proxy = this.tempRidProxies.get(tempRid);
+        if (proxy == null) {
+            throw new OGMException("RID temporal desconocido en BeforeCommit: " + tempRid, this);
+        }
+        if (!proxy.___isValid() || proxy.___isDeleted()) {
+            throw new OGMException("El objeto asociado al RID temporal " + tempRid + " fue eliminado o invalidado antes del commit.", this);
+        }
+        String realRid = proxy.___getRid();
+        if (realRid == null || realRid.startsWith("#-1:")) {
+            throw new OGMException("El RID temporal " + tempRid + " no fue persistido antes de BeforeCommit.", this);
+        }
+        return realRid;
+    }
+
+    private Map<String, Object> resolveParams(Map<String, Object> params) {
+        if (params == null || params.isEmpty()) {
+            return params;
+        }
+        Map<String, Object> resolved = new LinkedHashMap<>(params.size());
+        for (Map.Entry<String, Object> entry : params.entrySet()) {
+            resolved.put(entry.getKey(), resolveParamValue(entry.getValue()));
+        }
+        return resolved;
+    }
+
+    private Object resolveParamValue(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof String s) {
+            return resolveTempRids(s);
+        }
+        if (value instanceof RID r) {
+            return r.getBucketId() < 0 ? new RID(resolveTempRidToken(r.toString())) : r;
+        }
+        if (value instanceof List<?> list) {
+            List<Object> resolvedList = new ArrayList<>(list.size());
+            for (Object item : list) {
+                resolvedList.add(resolveParamValue(item));
+            }
+            return resolvedList;
+        }
+        if (value instanceof Set<?> set) {
+            Set<Object> resolvedSet = new LinkedHashSet<>(set.size());
+            for (Object item : set) {
+                resolvedSet.add(resolveParamValue(item));
+            }
+            return resolvedSet;
+        }
+        if (value instanceof Map<?, ?> map) {
+            Map<Object, Object> resolvedMap = new LinkedHashMap<>(map.size());
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                resolvedMap.put(entry.getKey(), resolveParamValue(entry.getValue()));
+            }
+            return resolvedMap;
+        }
+        return value;
+    }
+
+    private void revertPromotedVertices(List<PromotedVertex> promoted) {
+        for (int i = promoted.size() - 1; i >= 0; i--) {
+            PromotedVertex pv = promoted.get(i);
+            MutableVertex mv = pv.proxy().___getVertex().modify();
+            mv.setIdentity(new RID(pv.tempRid()));
+            if (pv.realRid() != null) {
+                this.dirty.remove(pv.realRid());
+                removeFromCache(pv.realRid());
+            }
+            this.dirty.put(pv.tempRid(), pv.proxy());
+            addToCache(pv.tempRid(), pv.proxy());
+            pv.proxy().___injectRid();
+        }
+        // Revertir también objetos nuevos creados durante Fase 3 con la tx activa
+        for (Map.Entry<String, Object> e : new ArrayList<>(this.dirty.entrySet())) {
+            String rid = e.getKey();
+            IObjectProxy o = (IObjectProxy) e.getValue();
+            if (!o.___isDeleted() && o.___isValid() && o.___isNew() && !rid.startsWith("#-1:")) {
+                String tempRid = new RID(-1, this.tempRidSequence.incrementAndGet()).toString();
+                MutableVertex mv = o.___getVertex().modify();
+                mv.setIdentity(new RID(tempRid));
+                this.dirty.remove(rid);
+                this.dirty.put(tempRid, o);
+                removeFromCache(rid);
+                addToCache(tempRid, o);
+                this.tempRidProxies.put(tempRid, o);
+                o.___injectRid();
+            }
+        }
+    }
+
+    
     /**
      * realiza un rollback sobre la transacción activa.
      */
@@ -521,6 +726,9 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
         }
 
         this.dirtyDeleted.clear();
+        this.afterBeginHooks.clear();
+        this.beforeCommitHooks.clear();
+        this.tempRidProxies.clear();
         // clean the invalid entries of auditor cache
         if (this.isAuditing()) {
             getAuditor().rollback();
@@ -601,8 +809,10 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
             VertexUtils.fillElement(v,omap);
             
             // fijar el RID temporal.
+            boolean isTempRid = false;
             if (!this.arcadedbTransact.isTransactionActive()) {
                 v.setIdentity(new RID(-1, this.tempRidSequence.incrementAndGet()));
+                isTempRid = true;
             } else {
                 v.save();
                 v.reload(); // forzar la recarga 
@@ -610,6 +820,9 @@ public class Transaction implements IActions.IStore, IActions.IGet, IActions.IQu
             LOGGER.log(Level.TRACE, "virtual RID: {}",v.getIdentity().toString());
             
             proxy = ObjectProxyFactory.create(o, v, this);
+            if (isTempRid) {
+                this.tempRidProxies.put(v.getIdentity().toString(), (IObjectProxy) proxy);
+            }
 
             // registrar el rid temporal para futuras referencias.
             //newrids.add(v.getIdentity().toString());
